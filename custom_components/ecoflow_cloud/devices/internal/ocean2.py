@@ -18,13 +18,30 @@ charging sign, and the sibling "group 7" block are still unconfirmed - see
 the diagnostic raw telemetry sensor's attributes for the full picture in the
 meantime.
 
-Battery SoC in particular has not shown up in any of ~8 captured
-(cmd_func=254, cmd_id=39) "displayPropertyUpload" messages so far, across a
-100%->99% transition - it may simply arrive via a different (cmd_func,
-cmd_id) pair entirely that this integration would otherwise silently drop.
-``_prepare_data`` therefore generically decodes and records *every* message
-type it sees (not just 254/39) under the diagnostic sensor's
-``other_message_types_seen`` attribute, specifically to help spot that.
+Battery SoC in particular did not show up in any of ~8 captured
+(cmd_func=254, cmd_id=39) "displayPropertyUpload" messages, across a
+100%->99% transition - it turned out to arrive via a completely different
+message type, (cmd_func=254, cmd_id=46), a much richer BMS/battery-pack
+report (its own serial number, cell voltages, temperatures, capacity
+counters, ...) that this integration would otherwise have silently
+discarded. ``_prepare_data`` now generically decodes and records *every*
+message type it sees (not just 254/39) under the diagnostic sensor's
+``other_message_types_seen`` attribute, which is exactly how 254/46 was
+found.
+
+Within 254/46's payload, ``f5.f2`` (an integer, observed value 99) matches
+the EcoFlow app's displayed SoC (99%) exactly, and is corroborated by a
+cluster of nearby float fields (``f5.f38``/``f55``/``f57``/``f58`` all
+~99.43, ``f5.f60``/``f61`` ~99.9) that look like alternate BMS-internal SoC
+estimation methods converging on roughly the same value - strong
+circumstantial support, though only a single SoC value has been directly
+observed so far (not yet seen it change and be re-confirmed). Promoted to a
+real "OCEAN 2 Battery SoC" sensor. The same payload also contains promising
+unconfirmed leads for later: a battery pack serial number (``f5.f16``), cell
+voltages in mV (``f5.f6``/``f7``/``f69``, ~3370-3390), temperatures in °C
+(``f5.f21``-``f5.f25``), and capacity counters in mAh (``f5.f28``/``f29``,
+~314000/313855) that could eventually yield an actual Wh/Ah capacity
+sensor - see docs/devices/OCEAN_2.md.
 """
 
 import enum
@@ -44,7 +61,12 @@ from custom_components.ecoflow_cloud.api.message import JSONDict, Message, Priva
 from custom_components.ecoflow_cloud.devices import BaseInternalDevice
 from custom_components.ecoflow_cloud.devices.internal import ocean2_protocol as proto
 from custom_components.ecoflow_cloud.entities import EcoFlowAbstractDataEntity
-from custom_components.ecoflow_cloud.sensor import QuotaStatusSensorEntity, StatusSensorEntity, WattsSensorEntity
+from custom_components.ecoflow_cloud.sensor import (
+    LevelSensorEntity,
+    QuotaStatusSensorEntity,
+    StatusSensorEntity,
+    WattsSensorEntity,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -74,6 +96,13 @@ class Command(enum.Enum):
         func=proto.DISPLAY_PROPERTY_UPLOAD_CMD_FUNC,
         id=proto.DISPLAY_PROPERTY_UPLOAD_CMD_ID,
     )
+
+    # Discovered 2026-07-10 via the generic "other_message_types_seen" catch-all
+    # (see module docstring) - a richer BMS/battery-pack report containing the
+    # SoC field, cell voltages, temperatures, capacity counters and a pack
+    # serial number. Not a "command" this integration sends, just an incoming
+    # report type it now recognises, same as DISPLAY_PROPERTY_UPLOAD.
+    BMS_REPORT = CommandFuncAndId(func=254, id=46)
 
 
 # Confirmed 2026-07-10 by correlating a live capture (Solar 562 W / Home 725 W
@@ -208,6 +237,16 @@ class Ocean2(BaseInternalDevice):
                         diagnostic=True,
                     )
                 )
+        # Discovered via (cmd_func=254, cmd_id=46), a separate BMS/battery-pack
+        # report - see module docstring and docs/devices/OCEAN_2.md.
+        result.append(
+            LevelSensorEntity(
+                client,
+                self,
+                f"{Command.BMS_REPORT.func}_{Command.BMS_REPORT.id}.soc",
+                "OCEAN 2 Battery SoC",
+            )
+        )
         result.append(self._status_sensor(client))
         return result
 
@@ -275,6 +314,12 @@ class Ocean2(BaseInternalDevice):
             if generic is not None:
                 cmd_key = f"{header.cmd_func}_{header.cmd_id}"
                 params[f"{_OTHER_MESSAGE_TYPES_PREFIX}{cmd_key}"] = generic
+
+            if header.cmd_func == Command.BMS_REPORT.func and header.cmd_id == Command.BMS_REPORT.id:
+                pack = generic.get("f5") if isinstance(generic, dict) else None
+                soc = pack.get("f2") if isinstance(pack, dict) else None
+                if soc is not None:
+                    params[f"{Command.BMS_REPORT.func}_{Command.BMS_REPORT.id}.soc"] = soc
 
             if header.cmd_func != Command.DISPLAY_PROPERTY_UPLOAD.func or header.cmd_id != Command.DISPLAY_PROPERTY_UPLOAD.id:
                 continue

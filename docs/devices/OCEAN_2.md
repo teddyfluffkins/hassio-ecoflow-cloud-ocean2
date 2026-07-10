@@ -78,6 +78,27 @@ self-test - only the sensor semantics changed, not the parsing logic.)
    decodes *every* message type it sees (not just 254/39) and records it
    under the diagnostic sensor's `other_message_types_seen` attribute so
    this can be investigated without needing raw MQTT frame captures again.
+8. **Update 2026-07-10 (SoC found):** the catch-all above paid off
+   immediately - `(cmd_func=254, cmd_id=46)` turned out to be a completely
+   separate, much richer BMS/battery-pack report, containing its own pack
+   serial number, cell voltages, temperatures, capacity counters, and (at
+   nested path `f5.f2`) an integer that matched the app's displayed SoC
+   (99%) exactly. Corroborated by a cluster of nearby fields
+   (`f5.f38`/`f55`/`f57`/`f58` all ~99.43, `f5.f60`/`f61` ~99.9) that look
+   like alternate BMS-internal SoC estimation methods converging on
+   roughly the same value - strong circumstantial support, though only a
+   single SoC value has been directly observed so far (not yet re-confirmed
+   against a second, different value). Promoted to a real sensor. Other
+   fields in the same payload are promising but still unconfirmed leads for
+   later:
+   - `f5.f16` - a string, looks like a battery pack serial number
+     (different from the main system's serial)
+   - `f5.f6` / `f5.f7` / `f5.f69` - integers ~3370-3390, plausibly cell
+     voltages in mV (fits LFP chemistry nicely)
+   - `f5.f21`-`f5.f25` - integers ~26-39, plausibly temperature sensors (°C)
+   - `f5.f28` / `f5.f29` - ~314000 / ~313855, plausibly full/remaining pack
+     capacity in mAh (their near-equality lines up with SoC being ~99%,
+     i.e. nearly full)
 
 ### Known limitation: partial/incremental updates
 
@@ -96,6 +117,11 @@ does not yet replicate the portal's full stateful merge logic.
   power is signed; negative has been directly observed to mean discharging.
   Charging sign is inferred, not yet directly confirmed - please report back
   if your battery ever reads negative while charging.
+- **OCEAN 2 Battery SoC** *(enabled by default)* - found 2026-07-10 in a
+  separate BMS/battery-pack report, `(cmd_func=254, cmd_id=46)`, path
+  `f5.f2`. Matched the app's displayed SoC exactly in the one sample seen so
+  far; please report back once you've seen it track a SoC change over time
+  for a fully independent confirmation.
 - **OCEAN 2 Raw Telemetry (Diagnostic)** - always available. State is the
   message sequence number; attributes contain the fully generic decode of
   the latest `cmd_func=254, cmd_id=39` payload (`raw_decoded`), plus
@@ -113,17 +139,21 @@ does not yet replicate the portal's full stateful merge logic.
 
 ### Help wanted
 
-Three things remain open:
+Four things remain open:
 
-1. **SoC.** Not found in `cmd_func=254, cmd_id=39` after ~8 captures across a
-   100% -> 99% transition (see above) - the next step is checking the new
-   `other_message_types_seen` attribute on the "OCEAN 2 Raw Telemetry"
-   sensor for any *other* `(cmd_func, cmd_id)` pair that shows up over time,
-   and seeing whether one of those contains something that tracks the SoC
-   %. Just let the integration run for a while (no special capture needed)
-   and paste that attribute's contents whenever it's grown a new entry, or
-   whenever you notice the SoC % change in the app.
-2. **Grid power.** Every capture so far has read Grid as 0 W (the observed
+1. **Re-confirm SoC across a change.** Only one SoC value (99%) has been
+   directly matched so far. If you can catch `254_46`'s `f5.f2` (visible in
+   the "OCEAN 2 Battery SoC" sensor, or in the raw telemetry sensor's
+   `other_message_types_seen` attribute) tracking a *change* in the app's
+   displayed % - even by 1% - that would turn this from "one clean match" into
+   a fully independent confirmation.
+2. **Battery pack capacity.** `254_46`'s `f5.f28`/`f5.f29` (~314000/313855)
+   look like full/remaining capacity in mAh, and `f5.f16` looks like a pack
+   serial number, but neither is confirmed yet - if you can catch a moment
+   where SoC is clearly not ~100% and compare the ratio of those two fields
+   against the app's SoC/capacity display, that would help confirm (or
+   rule out) that reading.
+3. **Grid power.** Every capture so far has read Grid as 0 W (the observed
    system runs with zero-feed-in/export blocking, so once the battery is
    full, excess solar gets curtailed rather than exported - Grid staying at
    0 is expected, not a capture gap). If your system ever imports from or
@@ -131,9 +161,9 @@ Three things remain open:
    Raw Telemetry" sensor's `raw_decoded` attribute against a dashboard
    screenshot taken at the same moment, and open an issue/PR with what you
    find.
-3. **`group_87.f6`, `group_7`, and the charging-side battery sign.** A
+4. **`group_87.f6`, `group_7`, and the charging-side battery sign.** A
    capture while charging (Battery power should read positive if the
    inferred sign convention holds) would confirm the last open question
-   about the three sensors already shipped, and any capture where
+   about the three power sensors already shipped, and any capture where
    `group_87.f6` finally diverges from `group_87.f3` would help explain what
    it actually is.
