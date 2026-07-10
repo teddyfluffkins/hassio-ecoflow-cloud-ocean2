@@ -27,14 +27,48 @@ Confirmed:
   * After removing the envelope (and decrypting if needed), ``pdata`` is
     itself a protobuf message. Its exact .proto schema (field numbers ->
     field names) is *not* fully confirmed yet - see NOT confirmed below.
+  * Within the top-level "group 87" repeated block, sub-field numbers 1, 3
+    and 4 are now CONFIRMED (2026-07-10) by correlating a live capture
+    against the EcoFlow portal dashboard at a moment where Solar/Home/
+    Battery were no longer all coincidentally equal:
+
+        portal:  Solar 562 W   Home 725 W   Grid 0 W   Battery 163 W (discharging), SoC 100%
+        raw:     group_87.f1=725   group_87.f3=562   group_87.f4=-163   group_87.f6=562
+
+    The energy balance closes exactly (Solar 562 + Battery-discharge 163 +
+    Grid 0 == Home 725), which is strong independent confirmation, not just
+    a plausible order-of-magnitude match:
+      - ``group_87.f1`` = Home/system load power (``sysLoadPwr``)
+      - ``group_87.f3`` = Solar/PV power (``pvInvPwr``)
+      - ``group_87.f4`` = Battery power (``bpPwr``); sign convention appears
+        to be negative == discharging, positive == charging (inferred from
+        this single discharging sample plus the sign convention used
+        consistently by every other EcoFlow device in this project - not
+        yet directly observed while charging).
+      - ``group_87.f6`` remains unexplained: in this sample it happens to
+        equal ``f3`` (562) again, same as it did in the earlier fully-
+        degenerate captures - could be a duplicate/second-phase reading, or
+        a distinct quantity that simply coincides here too. Still
+        diagnostic-only.
+    ``group_7`` (the sibling block) has *not* been re-correlated against a
+    non-degenerate capture yet and remains fully unconfirmed/diagnostic.
 
 NOT confirmed yet (help wanted - see docs/devices/OCEAN_2.md):
-  * Which field number corresponds to which named quantity
-    (``bpSoc``, ``bpPwr``, ``sysGridPwr``, ``sysLoadPwr``, ``mpptPwr``, ...).
-    The portal's own React code destructures an object with those names from
-    a decoded message, but the compiled protobuf reader that maps wire field
-    numbers to those names lives in a part of the bundle we have not
-    located.
+  * ``group_87.f6``'s real meaning (see above).
+  * Grid power (``sysGridPwr``) - in every capture so far Grid has read 0 W
+    (the observed system runs with zero-feed-in/export blocking, and once
+    the battery is full, excess solar is curtailed rather than exported -
+    so Grid staying at 0 is expected behaviour, not a capture gap, but it
+    also means proto3 default-value omission means no field number for
+    Grid has been observed on the wire yet).
+  * Battery SoC (``bpSoc``) - not yet seen as a distinct field; the portal
+    shows it, but it hasn't shown up disentangled from the power fields in
+    a capture yet.
+  * The sign convention for ``group_87.f4`` while *charging* (only
+    discharging has been directly observed so far).
+  * ``group_7``'s field mapping (unconfirmed, likely mirrors ``group_87``
+    but offset by conversion losses - see the ~3 W gap observed between the
+    two groups in an earlier fully-degenerate capture).
   * Because EcoFlow only serializes non-default/changed fields (normal
     proto3 behaviour), a single MQTT message is a *partial* update, not a
     full state snapshot - a stateful merge (like the portal itself does) is

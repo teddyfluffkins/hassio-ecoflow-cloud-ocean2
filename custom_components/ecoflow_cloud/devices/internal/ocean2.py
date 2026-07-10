@@ -9,9 +9,14 @@ is not confirmed about the wire protocol, and ``docs/devices/OCEAN_2.md`` for
 the human-readable version plus how to help confirm the remaining fields.
 
 Status: EXPERIMENTAL. Telemetry decoding works and has been validated against
-two real captured MQTT frames, but the exact meaning of most fields (which is
-Grid vs Battery vs SoC, etc.) is not yet confirmed - see the diagnostic raw
-telemetry sensor's attributes for the full picture in the meantime.
+real captured MQTT frames. As of 2026-07-10, Home Load / Solar / Battery power
+(group 87, sub-fields 1/3/4) are CONFIRMED by correlating a live capture
+against the EcoFlow dashboard at a moment where they were no longer
+coincidentally equal (energy balance closed exactly: Solar 562 W + Battery
+163 W discharging + Grid 0 W == Home 725 W). Grid power, SoC, the battery
+charging sign, and the sibling "group 7" block are still unconfirmed - see
+the diagnostic raw telemetry sensor's attributes for the full picture in the
+meantime.
 """
 
 import enum
@@ -63,14 +68,29 @@ class Command(enum.Enum):
     )
 
 
+# Confirmed 2026-07-10 by correlating a live capture (Solar 562 W / Home 725 W
+# / Grid 0 W / Battery 163 W discharging) against the raw decode - see the
+# detailed write-up in ocean2_protocol.py. The energy balance closes exactly
+# (562 + 163 == 725), which is strong confirmation, not just a plausible
+# order-of-magnitude match. The charging-side sign convention is inferred
+# (negative == discharging, positive == charging, matching every other
+# EcoFlow device in this project) but not yet directly observed while
+# charging - flag it if your battery ever reads negative while charging.
+_CONFIRMED_GROUP_87_POWER_SENSORS: tuple[tuple[int, str], ...] = (
+    (1, "OCEAN 2 Home Load Power"),
+    (3, "OCEAN 2 Solar Power"),
+    (4, "OCEAN 2 Battery Power"),
+)
+
 # Sub-field slots observed so far within the two "experimental power group"
-# top-level fields (see ocean2_protocol.py). Declared as fixed sensors since
-# Home Assistant entities must be defined up front; the full, unrestricted
-# decode is always available via the diagnostic raw-telemetry sensor's
-# attributes regardless of what shows up here.
+# top-level fields (see ocean2_protocol.py) that are NOT yet confirmed.
+# Declared as fixed (disabled-by-default, diagnostic) sensors since Home
+# Assistant entities must be defined up front; the full, unrestricted decode
+# is always available via the diagnostic raw-telemetry sensor's attributes
+# regardless of what shows up here.
 _EXPERIMENTAL_GROUP_SLOTS: dict[int, tuple[int, ...]] = {
     7: (1, 3, 4, 6),
-    87: (1, 3, 6),
+    87: (6,),
 }
 
 
@@ -147,6 +167,15 @@ class Ocean2(BaseInternalDevice):
     @override
     def sensors(self, client: EcoflowApiClient) -> Sequence[SensorEntity]:
         result: list[SensorEntity] = [Ocean2RawTelemetrySensorEntity(client, self)]
+        for slot, title in _CONFIRMED_GROUP_87_POWER_SENSORS:
+            result.append(
+                WattsSensorEntity(
+                    client,
+                    self,
+                    f"254_39.group_87.f{slot}",
+                    title,
+                )
+            )
         for group, slots in _EXPERIMENTAL_GROUP_SLOTS.items():
             for slot in slots:
                 result.append(
