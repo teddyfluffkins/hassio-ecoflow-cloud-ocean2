@@ -66,6 +66,19 @@ captured frames that validates the envelope/XOR handling - run it with
 comparison rather than a raw copied MQTT frame, so it isn't embedded in the
 self-test - only the sensor semantics changed, not the parsing logic.)
 
+7. **Update 2026-07-10 (later the same day):** ~8 further captures across a
+   100% -> 99% SoC transition were compared, and none of them contain a field
+   that behaves like a stable, slowly-decreasing percentage - everything
+   present in `cmd_func=254, cmd_id=39` either tracks the now-confirmed
+   power fields or fluctuates too much between captures a few seconds apart
+   to plausibly be SoC (which shouldn't move faster than ~1%/several
+   minutes). Working theory: `bpSoc` is not part of this message type at
+   all, and arrives via a different `(cmd_func, cmd_id)` pair that this
+   integration previously discarded outright. `_prepare_data` now generically
+   decodes *every* message type it sees (not just 254/39) and records it
+   under the diagnostic sensor's `other_message_types_seen` attribute so
+   this can be investigated without needing raw MQTT frame captures again.
+
 ### Known limitation: partial/incremental updates
 
 Like most EcoFlow devices, unchanged fields are simply omitted from a given
@@ -86,8 +99,12 @@ does not yet replicate the portal's full stateful merge logic.
 - **OCEAN 2 Raw Telemetry (Diagnostic)** - always available. State is the
   message sequence number; attributes contain the fully generic decode of
   the latest `cmd_func=254, cmd_id=39` payload (`raw_decoded`), plus
-  `cmd_func`/`cmd_id`/`enc_type`. Use this to correlate raw field numbers
-  against the EcoFlow app while the remaining unknowns get pinned down.
+  `cmd_func`/`cmd_id`/`enc_type`, plus `other_message_types_seen` - a dict of
+  every distinct `(cmd_func, cmd_id)` pair observed on the wire (keyed as
+  `"<cmd_func>_<cmd_id>"`, accumulates over time), each with its own generic
+  decode. Use this to correlate raw field numbers against the EcoFlow app
+  while the remaining unknowns get pinned down - and specifically to check
+  whether SoC is hiding in a message type outside 254/39.
 - **Experimental Power (field 7.N / 87.6, unconfirmed)** *(disabled by
   default)* - the sibling "group 7" block (still fully unconfirmed - likely
   mirrors group 87 but offset by conversion losses) plus `group_87.f6`,
@@ -96,22 +113,27 @@ does not yet replicate the portal's full stateful merge logic.
 
 ### Help wanted
 
-Two things remain open:
+Three things remain open:
 
-1. **Grid power and SoC.** Every capture so far has read Grid as 0 W (the
-   observed system runs with zero-feed-in/export blocking, so once the
-   battery is full, excess solar gets curtailed rather than exported - Grid
-   staying at 0 is expected, not a capture gap). If your system ever imports
-   from or exports to the grid, or you can catch a moment where SoC is
-   changing, that capture is exactly what's needed to locate those two
-   fields. Capture a few MQTT frames (browser devtools -> Network -> the
-   `mqtt` WebSocket connection -> right-click a message -> copy/save) or just
-   compare the "OCEAN 2 Raw Telemetry" sensor's `raw_decoded` attribute
-   against a dashboard screenshot taken at the same moment, and open an
-   issue/PR with what you find.
-2. **`group_87.f6`, `group_7`, and the charging-side battery sign.** Same
-   approach - a capture while charging (Battery power should read positive
-   if the inferred sign convention holds) would confirm the last open
-   question about the three sensors already shipped, and any capture where
+1. **SoC.** Not found in `cmd_func=254, cmd_id=39` after ~8 captures across a
+   100% -> 99% transition (see above) - the next step is checking the new
+   `other_message_types_seen` attribute on the "OCEAN 2 Raw Telemetry"
+   sensor for any *other* `(cmd_func, cmd_id)` pair that shows up over time,
+   and seeing whether one of those contains something that tracks the SoC
+   %. Just let the integration run for a while (no special capture needed)
+   and paste that attribute's contents whenever it's grown a new entry, or
+   whenever you notice the SoC % change in the app.
+2. **Grid power.** Every capture so far has read Grid as 0 W (the observed
+   system runs with zero-feed-in/export blocking, so once the battery is
+   full, excess solar gets curtailed rather than exported - Grid staying at
+   0 is expected, not a capture gap). If your system ever imports from or
+   exports to the grid, that's the moment to capture - compare the "OCEAN 2
+   Raw Telemetry" sensor's `raw_decoded` attribute against a dashboard
+   screenshot taken at the same moment, and open an issue/PR with what you
+   find.
+3. **`group_87.f6`, `group_7`, and the charging-side battery sign.** A
+   capture while charging (Battery power should read positive if the
+   inferred sign convention holds) would confirm the last open question
+   about the three sensors already shipped, and any capture where
    `group_87.f6` finally diverges from `group_87.f3` would help explain what
    it actually is.

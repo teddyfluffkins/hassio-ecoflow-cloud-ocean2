@@ -17,6 +17,14 @@ coincidentally equal (energy balance closed exactly: Solar 562 W + Battery
 charging sign, and the sibling "group 7" block are still unconfirmed - see
 the diagnostic raw telemetry sensor's attributes for the full picture in the
 meantime.
+
+Battery SoC in particular has not shown up in any of ~8 captured
+(cmd_func=254, cmd_id=39) "displayPropertyUpload" messages so far, across a
+100%->99% transition - it may simply arrive via a different (cmd_func,
+cmd_id) pair entirely that this integration would otherwise silently drop.
+``_prepare_data`` therefore generically decodes and records *every* message
+type it sees (not just 254/39) under the diagnostic sensor's
+``other_message_types_seen`` attribute, specifically to help spot that.
 """
 
 import enum
@@ -128,6 +136,9 @@ class Ocean2CommandMessage(PrivateAPIMessageProtocol):
         }
 
 
+_OTHER_MESSAGE_TYPES_PREFIX = "254_39.other_message_types."
+
+
 class Ocean2RawTelemetrySensorEntity(SensorEntity, EcoFlowAbstractDataEntity):
     """Diagnostic sensor exposing the fully generic decode of the latest
     (cmd_func=254, cmd_id=39) "displayPropertyUpload" message as attributes.
@@ -155,11 +166,20 @@ class Ocean2RawTelemetrySensorEntity(SensorEntity, EcoFlowAbstractDataEntity):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         params = self._device.data.params
+        other_message_types = {
+            key[len(_OTHER_MESSAGE_TYPES_PREFIX) :]: value
+            for key, value in params.items()
+            if key.startswith(_OTHER_MESSAGE_TYPES_PREFIX)
+        }
         return {
             "cmd_func": params.get("254_39.cmd_func"),
             "cmd_id": params.get("254_39.cmd_id"),
             "enc_type": params.get("254_39.enc_type"),
             "raw_decoded": params.get("254_39.raw_decoded"),
+            # Keyed by "<cmd_func>_<cmd_id>" for every distinct message type
+            # seen so far (accumulates over time) - see the module docstring
+            # for why this exists (hunting for e.g. bpSoc outside of 254/39).
+            "other_message_types_seen": other_message_types,
         }
 
 
@@ -232,31 +252,52 @@ class Ocean2(BaseInternalDevice):
                 header.pdata.hex() if header.pdata else None,
             )
 
-            if (
-                header.cmd_func == Command.DISPLAY_PROPERTY_UPLOAD.func
-                and header.cmd_id == Command.DISPLAY_PROPERTY_UPLOAD.id
-                and header.pdata is not None
-            ):
-                try:
-                    pdata = proto.maybe_decrypt_pdata(header.pdata, header.seq, header.enc_type)
-                    decoded = proto.decode_display_property_upload(pdata)
-                except proto.ProtoParseError as error:
-                    _LOGGER.warning("Failed to parse OCEAN 2 payload: %s. Raw: %s", error, header.pdata.hex())
-                    continue
+            if header.pdata is None:
+                continue
 
-                prefix = f"{Command.DISPLAY_PROPERTY_UPLOAD.func}_{Command.DISPLAY_PROPERTY_UPLOAD.id}"
-                params[f"{prefix}.seq"] = header.seq
-                params[f"{prefix}.cmd_func"] = header.cmd_func
-                params[f"{prefix}.cmd_id"] = header.cmd_id
-                params[f"{prefix}.enc_type"] = header.enc_type
-                params[f"{prefix}.raw_decoded"] = decoded["raw"]
-                for group, values in decoded["experimental_power_groups"].items():
-                    for slot, value in values.items():
-                        params[f"{prefix}.{group}.{slot}"] = value
+            try:
+                pdata = proto.maybe_decrypt_pdata(header.pdata, header.seq, header.enc_type)
+            except Exception as error:  # pylint: disable=broad-except
+                _LOGGER.warning("Failed to decrypt OCEAN 2 pdata: %s. Raw: %s", error, header.pdata.hex())
+                continue
 
-                res["cmdFunc"] = header.cmd_func
-                res["cmdId"] = header.cmd_id
-                res["timestamp"] = dt.utcnow()
+            # Record a generic decode of EVERY message type we see, keyed by
+            # (cmd_func, cmd_id) - not just the confirmed 254/39
+            # "displayPropertyUpload". Quantities like bpSoc (battery SoC)
+            # have not shown up in any 254/39 capture so far; they may well
+            # arrive via a message type this integration would otherwise
+            # silently ignore. See Ocean2RawTelemetrySensorEntity's
+            # ``other_message_types_seen`` attribute.
+            try:
+                generic = proto.generic_decode(pdata)
+            except proto.ProtoParseError:
+                generic = None
+            if generic is not None:
+                cmd_key = f"{header.cmd_func}_{header.cmd_id}"
+                params[f"{_OTHER_MESSAGE_TYPES_PREFIX}{cmd_key}"] = generic
+
+            if header.cmd_func != Command.DISPLAY_PROPERTY_UPLOAD.func or header.cmd_id != Command.DISPLAY_PROPERTY_UPLOAD.id:
+                continue
+
+            try:
+                decoded = proto.decode_display_property_upload(pdata)
+            except proto.ProtoParseError as error:
+                _LOGGER.warning("Failed to parse OCEAN 2 payload: %s. Raw: %s", error, header.pdata.hex())
+                continue
+
+            prefix = f"{Command.DISPLAY_PROPERTY_UPLOAD.func}_{Command.DISPLAY_PROPERTY_UPLOAD.id}"
+            params[f"{prefix}.seq"] = header.seq
+            params[f"{prefix}.cmd_func"] = header.cmd_func
+            params[f"{prefix}.cmd_id"] = header.cmd_id
+            params[f"{prefix}.enc_type"] = header.enc_type
+            params[f"{prefix}.raw_decoded"] = decoded["raw"]
+            for group, values in decoded["experimental_power_groups"].items():
+                for slot, value in values.items():
+                    params[f"{prefix}.{group}.{slot}"] = value
+
+            res["cmdFunc"] = header.cmd_func
+            res["cmdId"] = header.cmd_id
+            res["timestamp"] = dt.utcnow()
 
         return res
 
