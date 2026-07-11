@@ -99,6 +99,34 @@ self-test - only the sensor semantics changed, not the parsing logic.)
    - `f5.f28` / `f5.f29` - ~314000 / ~313855, plausibly full/remaining pack
      capacity in mAh (their near-equality lines up with SoC being ~99%,
      i.e. nearly full)
+9. **Update 2026-07-10 (charging sign CONFIRMED):** a capture during active
+   charging gave:
+
+   ```
+   portal:  Solar 2.5 kW   Home 0.44 kW   Grid 0 kW   Battery 2.06 kW (charging), SoC 48%
+   raw:     group_87.f1=441   group_87.f4=2060
+   ```
+
+   Energy balance again checks out (441 + 2060 = 2501 ≈ 2.5 kW Solar), and
+   `group_87.f4` is now **positive** while charging - combined with the
+   earlier discharging sample (negative), the sign convention is fully
+   confirmed: negative = discharging, positive = charging.
+
+   The same capture's `254_46.f5.f2` read 50 against the app's 48% - a
+   small (~2%) gap, most likely explained by capture-timing skew (SoC moves
+   noticeably faster while charging at ~2 kW than in the earlier
+   idle-at-100% samples, so a minute or two between the screenshot and the
+   telemetry dump would easily account for it) rather than the field
+   mapping being wrong. Still counts as reasonable secondary support, not
+   yet a fully independent confirmation - see "Help wanted" below.
+
+   Bonus find in this same capture: a `(cmd_func=53, cmd_id=113)` message
+   turned up, completely unrelated to the `cmd_func=254` family - a device
+   manifest listing every connected module's serial number (matches both
+   the main system SN and the `254_46` battery pack SN seen earlier, plus
+   five more serials for other modules/sub-devices not yet identified).
+   Not used for anything yet, but a promising lead for a future
+   "identify all connected hardware" diagnostic.
 
 ### Known limitation: partial/incremental updates
 
@@ -114,14 +142,14 @@ does not yet replicate the portal's full stateful merge logic.
 
 - **OCEAN 2 Home Load Power**, **OCEAN 2 Solar Power**, **OCEAN 2 Battery
   Power** *(enabled by default)* - confirmed 2026-07-10, see above. Battery
-  power is signed; negative has been directly observed to mean discharging.
-  Charging sign is inferred, not yet directly confirmed - please report back
-  if your battery ever reads negative while charging.
+  power is signed and fully confirmed both ways: negative = discharging,
+  positive = charging.
 - **OCEAN 2 Battery SoC** *(enabled by default)* - found 2026-07-10 in a
   separate BMS/battery-pack report, `(cmd_func=254, cmd_id=46)`, path
-  `f5.f2`. Matched the app's displayed SoC exactly in the one sample seen so
-  far; please report back once you've seen it track a SoC change over time
-  for a fully independent confirmation.
+  `f5.f2`. Matched the app's displayed SoC exactly in the first sample
+  (99%); a second sample during active charging was close but not exact
+  (50 vs. app's 48%), most likely capture-timing skew rather than a wrong
+  field - see "Help wanted" below for how to fully nail this down.
 - **OCEAN 2 Raw Telemetry (Diagnostic)** - always available. State is the
   message sequence number; attributes contain the fully generic decode of
   the latest `cmd_func=254, cmd_id=39` payload (`raw_decoded`), plus
@@ -139,31 +167,26 @@ does not yet replicate the portal's full stateful merge logic.
 
 ### Help wanted
 
-Four things remain open:
+Three things remain open:
 
-1. **Re-confirm SoC across a change.** Only one SoC value (99%) has been
-   directly matched so far. If you can catch `254_46`'s `f5.f2` (visible in
-   the "OCEAN 2 Battery SoC" sensor, or in the raw telemetry sensor's
-   `other_message_types_seen` attribute) tracking a *change* in the app's
-   displayed % - even by 1% - that would turn this from "one clean match" into
-   a fully independent confirmation.
-2. **Battery pack capacity.** `254_46`'s `f5.f28`/`f5.f29` (~314000/313855)
+1. **Pin down the small SoC gap.** The second sample read 50 (`254_46.f5.f2`)
+   against the app's 48%. If you can capture the screenshot and the
+   `raw_decoded`/`other_message_types_seen` attribute dump at *exactly* the
+   same moment (rather than a minute or two apart), and the gap disappears,
+   that confirms it was just timing skew. If a similarly-timed gap persists,
+   the field mapping may need a second look.
+2. **Battery pack capacity.** `254_46`'s `f5.f28`/`f5.f29` (~314000/313839)
    look like full/remaining capacity in mAh, and `f5.f16` looks like a pack
-   serial number, but neither is confirmed yet - if you can catch a moment
-   where SoC is clearly not ~100% and compare the ratio of those two fields
-   against the app's SoC/capacity display, that would help confirm (or
-   rule out) that reading.
-3. **Grid power.** Every capture so far has read Grid as 0 W (the observed
-   system runs with zero-feed-in/export blocking, so once the battery is
-   full, excess solar gets curtailed rather than exported - Grid staying at
-   0 is expected, not a capture gap). If your system ever imports from or
-   exports to the grid, that's the moment to capture - compare the "OCEAN 2
-   Raw Telemetry" sensor's `raw_decoded` attribute against a dashboard
-   screenshot taken at the same moment, and open an issue/PR with what you
-   find.
-4. **`group_87.f6`, `group_7`, and the charging-side battery sign.** A
-   capture while charging (Battery power should read positive if the
-   inferred sign convention holds) would confirm the last open question
-   about the three power sensors already shipped, and any capture where
-   `group_87.f6` finally diverges from `group_87.f3` would help explain what
-   it actually is.
+   serial number, but neither is confirmed yet - compare the ratio of those
+   two fields against the app's SoC/capacity display at a moment where SoC
+   is clearly not ~100%, to help confirm (or rule out) that reading.
+3. **Grid power, `group_87.f6`, and `group_7`.** Every capture so far has
+   read Grid as 0 W (the observed system runs with zero-feed-in/export
+   blocking, so once the battery is full, excess solar gets curtailed
+   rather than exported - Grid staying at 0 is expected, not a capture
+   gap). If your system ever imports from or exports to the grid, that's
+   the moment to capture - compare the "OCEAN 2 Raw Telemetry" sensor's
+   `raw_decoded` attribute against a dashboard screenshot taken at the same
+   moment, and open an issue/PR with what you find. Same capture would also
+   help explain `group_87.f6` (still equals `group_87.f3` in every sample
+   so far) and the sibling `group_7` block (still fully unconfirmed).

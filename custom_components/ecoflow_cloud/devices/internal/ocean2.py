@@ -34,14 +34,24 @@ the EcoFlow app's displayed SoC (99%) exactly, and is corroborated by a
 cluster of nearby float fields (``f5.f38``/``f55``/``f57``/``f58`` all
 ~99.43, ``f5.f60``/``f61`` ~99.9) that look like alternate BMS-internal SoC
 estimation methods converging on roughly the same value - strong
-circumstantial support, though only a single SoC value has been directly
-observed so far (not yet seen it change and be re-confirmed). Promoted to a
-real "OCEAN 2 Battery SoC" sensor. The same payload also contains promising
-unconfirmed leads for later: a battery pack serial number (``f5.f16``), cell
-voltages in mV (``f5.f6``/``f7``/``f69``, ~3370-3390), temperatures in °C
+circumstantial support. Promoted to a real "OCEAN 2 Battery SoC" sensor. A
+second, independent capture (SoC now 50/48%, see below) is consistent (small
+gap plausibly explained by capture-timing skew while charging at ~2 kW,
+which moves SoC noticeably faster than the earlier idle-at-100% samples).
+The same payload also contains promising unconfirmed leads for later: a
+battery pack serial number (``f5.f16``), cell voltages in mV
+(``f5.f6``/``f7``/``f69``, ~3370-3390), temperatures in °C
 (``f5.f21``-``f5.f25``), and capacity counters in mAh (``f5.f28``/``f29``,
-~314000/313855) that could eventually yield an actual Wh/Ah capacity
+~314000/313839) that could eventually yield an actual Wh/Ah capacity
 sensor - see docs/devices/OCEAN_2.md.
+
+CONFIRMED 2026-07-10 (later still): the battery charging sign. A capture
+during active charging (portal: Solar 2.5 kW, Home 0.44 kW, Grid 0 kW,
+Battery 2.06 kW *charging*) gave ``group_87.f1=441`` (Home) and
+``group_87.f4=2060`` - positive, while charging. Energy balance checks out
+(441 + 2060 = 2501, matching Solar's ~2.5 kW). Combined with the earlier
+discharging sample (negative), the sign convention is now fully confirmed:
+negative = discharging, positive = charging.
 """
 
 import enum
@@ -105,14 +115,13 @@ class Command(enum.Enum):
     BMS_REPORT = CommandFuncAndId(func=254, id=46)
 
 
-# Confirmed 2026-07-10 by correlating a live capture (Solar 562 W / Home 725 W
-# / Grid 0 W / Battery 163 W discharging) against the raw decode - see the
-# detailed write-up in ocean2_protocol.py. The energy balance closes exactly
-# (562 + 163 == 725), which is strong confirmation, not just a plausible
-# order-of-magnitude match. The charging-side sign convention is inferred
-# (negative == discharging, positive == charging, matching every other
-# EcoFlow device in this project) but not yet directly observed while
-# charging - flag it if your battery ever reads negative while charging.
+# Confirmed 2026-07-10 by correlating two live captures against the raw
+# decode - see the detailed write-up in ocean2_protocol.py. Discharging:
+# Solar 562 W / Home 725 W / Grid 0 W / Battery 163 W discharging
+# (group_87.f4 = -163). Charging: Solar 2.5 kW / Home 441 W / Grid 0 W /
+# Battery 2.06 kW charging (group_87.f4 = +2060). Both energy balances close
+# exactly (562+163==725, 441+2060≈2501≈2500), and together they fully confirm
+# the sign convention: negative == discharging, positive == charging.
 _CONFIRMED_GROUP_87_POWER_SENSORS: tuple[tuple[int, str], ...] = (
     (1, "OCEAN 2 Home Load Power"),
     (3, "OCEAN 2 Solar Power"),
