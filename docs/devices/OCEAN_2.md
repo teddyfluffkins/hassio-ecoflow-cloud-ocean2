@@ -127,6 +127,47 @@ self-test - only the sensor semantics changed, not the parsing logic.)
    five more serials for other modules/sub-devices not yet identified).
    Not used for anything yet, but a promising lead for a future
    "identify all connected hardware" diagnostic.
+10. **Update 2026-07-11 (gap analysis vs. other devices in this project +
+    per-phase sensors added):** compared against this project's other
+    three-phase-capable/circuit-level devices
+    (`devices/public/smart_home_panel.py`/`_2.py`, `devices/internal/
+    smart_meter.py`, `stream_ac.py`, `delta_pro_3.py`) to see what kind of
+    telemetry they expose that OCEAN 2 doesn't yet: per-phase/per-circuit
+    voltage (`VoltSensorEntity`) and current (`AmpSensorEntity`), cell
+    voltage min/max (`MilliVoltSensorEntity`), pack temperature
+    (`CelsiusSensorEntity`/`MilliCelsiusSensorEntity`), and capacity
+    (`CapacitySensorEntity`). OCEAN 2's `f4` field (inside `cmd_func=254,
+    cmd_id=39`) turns out to hold exactly this kind of data, just not yet
+    confirmed:
+    - `f4.f3.f1[]` - one item per AC phase (index sub-field `f6` = 1/2/3),
+      with sub-fields `f3`/`f4`/`f5`. Hypothesis: reactive/real/apparent
+      power per phase - `f5 >= f4` holds in every sample so far, which is
+      exactly the S ≥ P relationship (S² = P² + Q²) you'd expect if `f4` is
+      real power and `f5` is apparent power.
+    - `f4.f4.f1[]` - one item per AC phase (index sub-field `f5` = 1/2/3),
+      single value `f4`. Stays in the same ~200-290 range regardless of
+      total load level across every sample so far (unlike the clearly
+      load-scaling power fields above) - more consistent with per-phase
+      voltage than a power quantity.
+    - `f118.f2` - single scalar; ÷100 lands at a plausible device
+      temperature (~32-34°C).
+
+    All exposed as new disabled-by-default diagnostic sensors (Watts for
+    the power guess, Volts for the voltage guess, `MilliCelsiusSensorEntity`
+    for the temperature guess) so they're easy to enable and graph while
+    correlating, instead of only living in the raw JSON dump. Same for
+    254/46's remaining BMS fields: cell voltages (`f5.f6`/`f7`/`f69`, via
+    `MilliVoltSensorEntity`), five pack temperature sensors (`f5.f21`-`f25`,
+    via `CelsiusSensorEntity`), and full/remaining capacity (`f5.f28`/`f29`,
+    via `CapacitySensorEntity`).
+
+    Implementation note: the per-phase groups are repeated protobuf fields,
+    and because of partial-update omission a given message may only include
+    the phases that changed - so list position is not a stable phase
+    identity (a message covering only phase 2 and 3 would put phase 2 at
+    list index 0). `_merge_indexed_items` in `ocean2.py` reads each item's
+    own index sub-field (`f6` for the power group, `f5` for the voltage
+    group) instead of trusting list order.
 
 ### Known limitation: partial/incremental updates
 
@@ -163,11 +204,20 @@ does not yet replicate the portal's full stateful merge logic.
   default)* - the sibling "group 7" block (still fully unconfirmed - likely
   mirrors group 87 but offset by conversion losses) plus `group_87.f6`,
   which remains unexplained after two data points.
+- **Experimental Phase 1/2/3 Power** and **Experimental Phase 1/2/3
+  Voltage** *(disabled by default)* - added 2026-07-11, see update #10 above.
+  Best-guess per-AC-phase power (W) and voltage (V) breakdown from `f4.f3`
+  and `f4.f4`. Unconfirmed - enable and compare against a per-phase-aware
+  view in the EcoFlow app (or a clamp meter) to help nail down the mapping.
+- **Experimental Device Temperature**, **Experimental Cell Voltage** (x3),
+  **Experimental Pack Temperature** (x5), **Experimental Pack Capacity**
+  (x2) *(disabled by default)* - added 2026-07-11, see update #10 above.
+  Best-guess readings from `f118.f2` and 254/46's remaining BMS fields.
 - **Status** - standard quota/online status sensor.
 
 ### Help wanted
 
-Three things remain open:
+Four things remain open:
 
 1. **Pin down the small SoC gap.** The second sample read 50 (`254_46.f5.f2`)
    against the app's 48%. If you can capture the screenshot and the
@@ -190,3 +240,11 @@ Three things remain open:
    moment, and open an issue/PR with what you find. Same capture would also
    help explain `group_87.f6` (still equals `group_87.f3` in every sample
    so far) and the sibling `group_7` block (still fully unconfirmed).
+4. **Per-phase power/voltage and BMS details.** The new "Experimental Phase
+   N Power/Voltage" and BMS sensors (see Sensors above) are pure hypotheses
+   from value ranges alone, with no known-imbalanced-phase capture to check
+   them against yet. If your EcoFlow app has any per-phase view (or you have
+   a clamp meter), enable those sensors and compare - especially useful at a
+   moment where the phases are visibly unequal (e.g. a single-phase
+   appliance drawing a lot of power on just one leg), since that's when a
+   wrong phase-index mapping would be most obvious.

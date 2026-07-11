@@ -52,6 +52,39 @@ Battery 2.06 kW *charging*) gave ``group_87.f1=441`` (Home) and
 (441 + 2060 = 2501, matching Solar's ~2.5 kW). Combined with the earlier
 discharging sample (negative), the sign convention is now fully confirmed:
 negative = discharging, positive = charging.
+
+Speculative per-phase / BMS-detail sensors (2026-07-11): the same 254/39
+payload's top-level ``f4`` field turned out to hold a nested, three-phase
+breakdown, and 254/46's BMS report has more than just SoC. None of this is
+confirmed - see docs/devices/OCEAN_2.md for the full reasoning - but the
+value ranges and internal consistency are promising enough to expose as
+disabled-by-default diagnostic sensors rather than leaving them buried in
+the raw JSON dump:
+  * ``f4.f3.f1[]`` - repeated, one item per AC phase (index sub-field
+    ``f6`` = 1/2/3). Sub-fields ``f3``/``f4``/``f5`` are hypothesised as
+    reactive/real/apparent power per phase (``f5 >= f4`` holds in every
+    sample so far, consistent with apparent power >= real power; S² = P² +
+    Q² is the textbook relationship). Exposed as Watts, best guess.
+  * ``f4.f4.f1[]`` - repeated, one item per AC phase (index sub-field
+    ``f5`` = 1/2/3), single value ``f4``. Stays in the same ~200-290 range
+    regardless of total load level across every sample so far, unlike the
+    power-like fields above which scale with load - more consistent with
+    per-phase voltage than with a power quantity. Exposed as Volts, best
+    guess.
+  * ``f118.f2`` - single scalar, ~3200-3400 across samples; divided by 100
+    lands at a very plausible device-temperature range (~32-34°C). Exposed
+    via ``MilliCelsiusSensorEntity`` (this project's existing "divide raw
+    integer by 100" temperature sensor, despite the class name).
+  * 254/46's ``f5.f6``/``f7``/``f69`` (~3370 mV, plausible LFP cell
+    voltages), ``f5.f21``-``f5.f25`` (~26-49, plausible per-sensor pack
+    temperatures in °C), and ``f5.f28``/``f29`` (~314000 mAh, plausible
+    full/remaining pack capacity) are exposed the same way.
+
+Repeated groups are merged into ``params`` keyed by each item's own index
+sub-field (``f6``/``f5`` above), NOT by list position - list position is
+unstable across partial-update messages (only changed items are included,
+so a message covering only phase 2 and 3 would put phase 2 at list index 0).
+See ``_merge_indexed_items``.
 """
 
 import enum
@@ -72,9 +105,14 @@ from custom_components.ecoflow_cloud.devices import BaseInternalDevice
 from custom_components.ecoflow_cloud.devices.internal import ocean2_protocol as proto
 from custom_components.ecoflow_cloud.entities import EcoFlowAbstractDataEntity
 from custom_components.ecoflow_cloud.sensor import (
+    CapacitySensorEntity,
+    CelsiusSensorEntity,
     LevelSensorEntity,
+    MilliCelsiusSensorEntity,
+    MilliVoltSensorEntity,
     QuotaStatusSensorEntity,
     StatusSensorEntity,
+    VoltSensorEntity,
     WattsSensorEntity,
 )
 
@@ -138,6 +176,47 @@ _EXPERIMENTAL_GROUP_SLOTS: dict[int, tuple[int, ...]] = {
     7: (1, 3, 4, 6),
     87: (6,),
 }
+
+# Speculative per-phase groups nested under top-level field "f4" - see the
+# module docstring for the reasoning behind the unit/entity-class guesses.
+# Each entry: (path from f4 to the repeated item list, index sub-field name,
+# param-key path segment, sub-fields to expose per item).
+_PHASES = (1, 2, 3)
+_F4_F3_SUBFIELDS = ("f3", "f4", "f5")  # hypothesised reactive/real/apparent power
+_F4_F4_SUBFIELDS = ("f4",)  # hypothesised voltage
+
+# 254/46 (BMS report) flat sub-fields under "f5" that look promising but are
+# not yet confirmed - see module docstring.
+_BMS_CELL_VOLTAGE_FIELDS = ("f6", "f7", "f69")
+_BMS_TEMPERATURE_FIELDS = ("f21", "f22", "f23", "f24", "f25")
+_BMS_CAPACITY_FIELDS = ("f28", "f29")
+
+
+def _merge_indexed_items(params: JSONDict, prefix: str, container: Any, index_key: str) -> None:
+    """Merge a repeated protobuf group (decoded generically, so either a
+    single dict or a list of dicts depending on how many items were present
+    in this particular partial-update message) into ``params``, keyed by
+    each item's own index sub-field rather than its position in the list.
+
+    List position is NOT a stable phase/item identity across messages,
+    because partial updates only include items that changed - e.g. a
+    message might contain only phase 2 and phase 3, in which case list
+    position 0 would be phase 2, not phase 1. Reading the explicit index
+    field avoids that trap.
+    """
+    if container is None:
+        return
+    items = container if isinstance(container, list) else [container]
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        idx = item.get(index_key)
+        if idx is None:
+            continue
+        for key, value in item.items():
+            if key == index_key:
+                continue
+            params[f"{prefix}.{idx}.{key}"] = value
 
 
 class Ocean2CommandMessage(PrivateAPIMessageProtocol):
@@ -248,14 +327,91 @@ class Ocean2(BaseInternalDevice):
                 )
         # Discovered via (cmd_func=254, cmd_id=46), a separate BMS/battery-pack
         # report - see module docstring and docs/devices/OCEAN_2.md.
+        bms_prefix = f"{Command.BMS_REPORT.func}_{Command.BMS_REPORT.id}"
         result.append(
             LevelSensorEntity(
                 client,
                 self,
-                f"{Command.BMS_REPORT.func}_{Command.BMS_REPORT.id}.soc",
+                f"{bms_prefix}.soc",
                 "OCEAN 2 Battery SoC",
             )
         )
+
+        # Speculative per-phase power (f4.f3) and voltage (f4.f4) sensors -
+        # see module docstring for why these units/entity classes are a best
+        # guess, not a confirmed mapping.
+        for phase in _PHASES:
+            for sub in _F4_F3_SUBFIELDS:
+                result.append(
+                    WattsSensorEntity(
+                        client,
+                        self,
+                        f"254_39.f4_f3.phase.{phase}.{sub}",
+                        f"Experimental Phase {phase} Power (field f4.f3.{sub}, unconfirmed)",
+                        enabled=False,
+                        diagnostic=True,
+                    )
+                )
+            for sub in _F4_F4_SUBFIELDS:
+                result.append(
+                    VoltSensorEntity(
+                        client,
+                        self,
+                        f"254_39.f4_f4.phase.{phase}.{sub}",
+                        f"Experimental Phase {phase} Voltage (field f4.f4.{sub}, unconfirmed)",
+                        enabled=False,
+                        diagnostic=True,
+                    )
+                )
+
+        # Speculative device temperature (top-level f118.f2).
+        result.append(
+            MilliCelsiusSensorEntity(
+                client,
+                self,
+                "254_39.f118.f2",
+                "Experimental Device Temperature (field 118.2, unconfirmed)",
+                enabled=False,
+                diagnostic=True,
+            )
+        )
+
+        # Speculative BMS-pack details (254/46) - cell voltages, per-sensor
+        # pack temperatures, and full/remaining capacity.
+        for sub in _BMS_CELL_VOLTAGE_FIELDS:
+            result.append(
+                MilliVoltSensorEntity(
+                    client,
+                    self,
+                    f"{bms_prefix}.{sub}",
+                    f"Experimental Cell Voltage (field 46.{sub[1:]}, unconfirmed)",
+                    enabled=False,
+                    diagnostic=True,
+                )
+            )
+        for sub in _BMS_TEMPERATURE_FIELDS:
+            result.append(
+                CelsiusSensorEntity(
+                    client,
+                    self,
+                    f"{bms_prefix}.{sub}",
+                    f"Experimental Pack Temperature (field 46.{sub[1:]}, unconfirmed)",
+                    enabled=False,
+                    diagnostic=True,
+                )
+            )
+        for sub in _BMS_CAPACITY_FIELDS:
+            result.append(
+                CapacitySensorEntity(
+                    client,
+                    self,
+                    f"{bms_prefix}.{sub}",
+                    f"Experimental Pack Capacity (field 46.{sub[1:]}, unconfirmed)",
+                    enabled=False,
+                    diagnostic=True,
+                )
+            )
+
         result.append(self._status_sensor(client))
         return result
 
@@ -325,10 +481,17 @@ class Ocean2(BaseInternalDevice):
                 params[f"{_OTHER_MESSAGE_TYPES_PREFIX}{cmd_key}"] = generic
 
             if header.cmd_func == Command.BMS_REPORT.func and header.cmd_id == Command.BMS_REPORT.id:
+                bms_prefix = f"{Command.BMS_REPORT.func}_{Command.BMS_REPORT.id}"
                 pack = generic.get("f5") if isinstance(generic, dict) else None
-                soc = pack.get("f2") if isinstance(pack, dict) else None
-                if soc is not None:
-                    params[f"{Command.BMS_REPORT.func}_{Command.BMS_REPORT.id}.soc"] = soc
+                if isinstance(pack, dict):
+                    soc = pack.get("f2")
+                    if soc is not None:
+                        params[f"{bms_prefix}.soc"] = soc
+                    # Speculative BMS-pack details - see module docstring.
+                    for sub in (*_BMS_CELL_VOLTAGE_FIELDS, *_BMS_TEMPERATURE_FIELDS, *_BMS_CAPACITY_FIELDS):
+                        val = pack.get(sub)
+                        if val is not None:
+                            params[f"{bms_prefix}.{sub}"] = val
 
             if header.cmd_func != Command.DISPLAY_PROPERTY_UPLOAD.func or header.cmd_id != Command.DISPLAY_PROPERTY_UPLOAD.id:
                 continue
@@ -348,6 +511,27 @@ class Ocean2(BaseInternalDevice):
             for group, values in decoded["experimental_power_groups"].items():
                 for slot, value in values.items():
                     params[f"{prefix}.{group}.{slot}"] = value
+
+            # Speculative per-phase power/voltage groups and device
+            # temperature, nested under top-level "f4"/"f118" - see module
+            # docstring. Merged by each item's own index sub-field, not list
+            # position (see _merge_indexed_items).
+            raw = decoded["raw"] if isinstance(decoded["raw"], dict) else {}
+            f4_data = raw.get("f4") if isinstance(raw.get("f4"), dict) else None
+            if f4_data is not None:
+                power_group = f4_data.get("f3")
+                power_items = power_group.get("f1") if isinstance(power_group, dict) else None
+                _merge_indexed_items(params, f"{prefix}.f4_f3.phase", power_items, "f6")
+
+                voltage_group = f4_data.get("f4")
+                voltage_items = voltage_group.get("f1") if isinstance(voltage_group, dict) else None
+                _merge_indexed_items(params, f"{prefix}.f4_f4.phase", voltage_items, "f5")
+
+            f118_data = raw.get("f118") if isinstance(raw.get("f118"), dict) else None
+            if f118_data is not None:
+                temp_val = f118_data.get("f2")
+                if temp_val is not None:
+                    params[f"{prefix}.f118.f2"] = temp_val
 
             res["cmdFunc"] = header.cmd_func
             res["cmdId"] = header.cmd_id
