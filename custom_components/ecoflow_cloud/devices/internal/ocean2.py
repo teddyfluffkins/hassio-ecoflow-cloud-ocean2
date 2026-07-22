@@ -9,12 +9,13 @@ is not confirmed about the wire protocol, and ``docs/devices/OCEAN_2.md`` for
 the human-readable version plus how to help confirm the remaining fields.
 
 Status: EXPERIMENTAL. Telemetry decoding works and has been validated against
-real captured MQTT frames. As of 2026-07-10, Home Load / Solar / Battery power
-(group 87, sub-fields 1/3/4) are CONFIRMED by correlating a live capture
+real captured MQTT frames. Home Load / Grid / Solar / Battery power (group 87,
+sub-fields 1/2/3/4) are CONFIRMED by correlating live captures
 against the EcoFlow dashboard at a moment where they were no longer
 coincidentally equal (energy balance closed exactly: Solar 562 W + Battery
-163 W discharging + Grid 0 W == Home 725 W). Grid power, SoC, the battery
-charging sign, and the sibling "group 7" block are still unconfirmed - see
+163 W discharging + Grid 0 W == Home 725 W). Grid import was confirmed on
+2026-07-22 across multiple non-zero portal samples. The Grid export sign and
+the sibling "group 7" block are still unconfirmed - see
 the diagnostic raw telemetry sensor's attributes for the full picture in the
 meantime.
 
@@ -162,6 +163,7 @@ class Command(enum.Enum):
 # the sign convention: negative == discharging, positive == charging.
 _CONFIRMED_GROUP_87_POWER_SENSORS: tuple[tuple[int, str], ...] = (
     (1, "OCEAN 2 Home Load Power"),
+    (2, "OCEAN 2 Grid Power"),
     (3, "OCEAN 2 Solar Power"),
     (4, "OCEAN 2 Battery Power"),
 )
@@ -511,6 +513,29 @@ class Ocean2(BaseInternalDevice):
             for group, values in decoded["experimental_power_groups"].items():
                 for slot, value in values.items():
                     params[f"{prefix}.{group}.{slot}"] = value
+
+            # group_87.f2 is signed Grid power (positive import). EcoFlow's
+            # sparse proto3 updates sometimes omit it even during import and
+            # always omit a zero. Home/Solar and Battery are also delivered
+            # in separate sparse frames, so carry the latest Battery value
+            # into the balance instead of treating an omitted f4 as zero.
+            group_87 = decoded["experimental_power_groups"].get("group_87")
+            if isinstance(group_87, dict):
+                battery_key = f"{prefix}.group_87.f4"
+                previous_battery_power = params.get(
+                    battery_key,
+                    self.data.params.get(battery_key),
+                )
+                grid_power = proto.derive_group_87_grid_power(
+                    group_87,
+                    previous_battery_power=(
+                        float(previous_battery_power)
+                        if isinstance(previous_battery_power, (int, float))
+                        else None
+                    ),
+                )
+                if grid_power is not None:
+                    params[f"{prefix}.group_87.f2"] = grid_power
 
             # Speculative per-phase power/voltage groups and device
             # temperature, nested under top-level "f4"/"f118" - see module

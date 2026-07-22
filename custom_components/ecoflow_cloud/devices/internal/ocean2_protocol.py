@@ -1,6 +1,6 @@
 """Wire-level protocol handling for the EcoFlow OCEAN 2 home battery.
 
-Reverse-engineering status (as of 2026-07-10)
+Reverse-engineering status (as of 2026-07-22)
 ----------------------------------------------
 The OCEAN 2 / OCEAN 2 Plus product line is not covered by EcoFlow's public
 Developer API and is not part of the same "IOT_APP" device family as
@@ -27,8 +27,9 @@ Confirmed:
   * After removing the envelope (and decrypting if needed), ``pdata`` is
     itself a protobuf message. Its exact .proto schema (field numbers ->
     field names) is *not* fully confirmed yet - see NOT confirmed below.
-  * Within the top-level "group 87" repeated block, sub-field numbers 1, 3
-    and 4 are now CONFIRMED (2026-07-10) by correlating a live capture
+  * Within the top-level "group 87" repeated block, sub-field numbers 1, 2,
+    3 and 4 are now CONFIRMED. Fields 1/3/4 were confirmed on 2026-07-10 by
+    correlating a live capture
     against the EcoFlow portal dashboard at a moment where Solar/Home/
     Battery were no longer all coincidentally equal:
 
@@ -39,6 +40,9 @@ Confirmed:
     Grid 0 == Home 725), which is strong independent confirmation, not just
     a plausible order-of-magnitude match:
       - ``group_87.f1`` = Home/system load power (``sysLoadPwr``)
+      - ``group_87.f2`` = signed Grid power (``sysGridPwr``), positive for
+        import. Confirmed 2026-07-22 across multiple 210-1660 W import
+        samples against both the portal and the atomic power balance.
       - ``group_87.f3`` = Solar/PV power (``pvInvPwr``)
       - ``group_87.f4`` = Battery power (``bpPwr``); sign convention appears
         to be negative == discharging, positive == charging (inferred from
@@ -55,12 +59,9 @@ Confirmed:
 
 NOT confirmed yet (help wanted - see docs/devices/OCEAN_2.md):
   * ``group_87.f6``'s real meaning (see above).
-  * Grid power (``sysGridPwr``) - in every capture so far Grid has read 0 W
-    (the observed system runs with zero-feed-in/export blocking, and once
-    the battery is full, excess solar is curtailed rather than exported -
-    so Grid staying at 0 is expected behaviour, not a capture gap, but it
-    also means proto3 default-value omission means no field number for
-    Grid has been observed on the wire yet).
+  * The export sign of Grid power. Positive import is confirmed; the
+    observed system blocks export, so a negative/export sample has not yet
+    occurred.
   * Battery SoC (``bpSoc``) - not yet seen as a distinct field; the portal
     shows it, but it hasn't shown up disentangled from the power fields in
     a capture yet.
@@ -477,6 +478,45 @@ def decode_display_property_upload(pdata: bytes) -> dict[str, Any]:
     return {"raw": raw, "experimental_power_groups": experimental}
 
 
+def derive_group_87_grid_power(
+    group: dict[str, float],
+    *,
+    previous_battery_power: float | None = None,
+) -> float | None:
+    """Return signed grid power from a sparse group-87 update.
+
+    ``f2`` is the device's direct grid-power value (positive import).  Like
+    normal proto3 scalar fields it is often omitted, including for zero, and
+    some partial messages omit it even while importing.  When the same
+    message contains the coherent Home/Solar pair, reconstruct the missing
+    value from the confirmed balance instead of retaining a stale import:
+
+        Grid = Home + Battery(charging-positive) - Solar
+
+    Battery power is delivered independently in other sparse updates, so a
+    Home/Solar frame may omit ``f4`` while the battery is actively charging.
+    In that case use the last reported battery power supplied by the caller;
+    falling back to zero is only for startup, before any battery update has
+    been seen.  Return ``None`` for genuinely partial Home/Solar updates so
+    the stateful parameter merge can retain the last complete reading.
+    """
+    if "f2" in group:
+        grid_power = float(group["f2"])
+    else:
+        if "f1" not in group or "f3" not in group:
+            return None
+        battery_power = group.get("f4", previous_battery_power)
+        if battery_power is None:
+            battery_power = 0.0
+        grid_power = float(group["f1"]) + float(battery_power) - float(group["f3"])
+
+    # The portal displays tiny balance residuals as 0 W. Apply the same
+    # deadband so rounding/asynchronous sparse fields do not create 1-9 W
+    # phantom import/export or unnecessarily block surplus charging.
+    grid_power = round(grid_power, 2)
+    return 0.0 if abs(grid_power) < 10.0 else grid_power
+
+
 # ---------------------------------------------------------------------------
 # Self-test: validates the envelope/XOR/generic-decode logic above against
 # two real MQTT frames captured from the EcoFlow web portal (base64, MQTT
@@ -563,6 +603,56 @@ def _selftest() -> None:
         check(abs(value - 606.0) < 5, f"group_7 value {value} ~= 606.0 (dashboard: ~604W)")
     for value in groups["group_87"].values():
         check(abs(value - 609.0) < 5, f"group_87 value {value} ~= 609.0 (dashboard: ~604W)")
+
+    print("Grid-power mapping and sparse-update fallback:")
+    check(derive_group_87_grid_power({"f2": 640.0}) == 640.0, "direct f2 import")
+    check(derive_group_87_grid_power({"f2": 0.0}) == 0.0, "explicit direct f2 zero")
+    check(derive_group_87_grid_power({"f2": 1.0}) == 0.0, "direct portal-zero deadband")
+    check(
+        derive_group_87_grid_power({"f1": 2930.0, "f3": 2240.0}) == 690.0,
+        "derive import from Home-Solar when f2 is omitted",
+    )
+    check(
+        derive_group_87_grid_power({"f1": 2940.0, "f3": 3410.0, "f4": 470.0}) == 0.0,
+        "derive zero while battery is charging",
+    )
+    check(
+        derive_group_87_grid_power(
+            {"f1": 750.0, "f3": 2520.0},
+            previous_battery_power=1770.0,
+        )
+        == 0.0,
+        "reuse battery power when a Home/Solar partial frame omits f4",
+    )
+    check(
+        derive_group_87_grid_power(
+            {"f1": 750.0, "f3": 2520.0, "f4": 1700.0},
+            previous_battery_power=1770.0,
+        )
+        == -70.0,
+        "current f4 overrides cached battery power",
+    )
+    check(
+        derive_group_87_grid_power(
+            {"f1": 2930.0, "f3": 2240.0, "f4": 0.0},
+            previous_battery_power=1770.0,
+        )
+        == 690.0,
+        "explicit zero f4 overrides cached battery power",
+    )
+    check(
+        derive_group_87_grid_power(
+            {"f1": 725.0, "f3": 562.0},
+            previous_battery_power=-163.0,
+        )
+        == 0.0,
+        "reuse negative battery power while discharging",
+    )
+    check(
+        derive_group_87_grid_power({"f1": 972.0, "f3": 631.0, "f4": -340.0}) == 0.0,
+        "clamp a 1 W sparse-balance residual to portal zero",
+    )
+    check(derive_group_87_grid_power({"f3": 2300.0}) is None, "retain state on partial update")
 
     print("XOR helper vs. portal's own getXor() reference:")
 

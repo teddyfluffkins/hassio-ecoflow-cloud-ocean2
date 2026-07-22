@@ -179,10 +179,30 @@ state object. This integration currently exposes whatever was in the
 *latest* message as-is (via `EcoflowDataHolder`'s usual param merging); it
 does not yet replicate the portal's full stateful merge logic.
 
+11. **Update 2026-07-22 (Grid import CONFIRMED):** during multiple natural
+   grid-import periods the portal showed 0.21-1.66 kW while
+   `group_87.f2` tracked the same value. Atomic examples include Home 2.69
+   kW, Solar 2.08 kW, Battery 0 kW, `f2=0.61 kW`, and Home 4.00 kW, Solar
+   2.55 kW, Battery 0 kW, `f2=1.45 kW`. Therefore `group_87.f2` is
+   **signed Grid power**, with positive values meaning import. Export sign is
+   not yet observed because this installation blocks feed-in.
+
+   Proto3 sparse updates sometimes omit `f2` even during import and always
+   omit a zero. The integration therefore uses direct `f2` when present and
+   otherwise reconstructs it as
+   `Home + Battery(charging-positive) - Solar`. Home/Solar and Battery can
+   arrive in separate partial frames, so an omitted `f4` uses the last
+   reported Battery value rather than incorrectly assuming 0 W; genuinely
+   partial Home/Solar frames retain the last complete Grid value. A small
+   ±10 W deadband mirrors the portal's 0 W display and suppresses harmless
+   rounding residuals from the sparse balance.
+
 ### Sensors
 
-- **OCEAN 2 Home Load Power**, **OCEAN 2 Solar Power**, **OCEAN 2 Battery
-  Power** *(enabled by default)* - confirmed 2026-07-10, see above. Battery
+- **OCEAN 2 Home Load Power**, **OCEAN 2 Grid Power**, **OCEAN 2 Solar
+  Power**, **OCEAN 2 Battery Power** *(enabled by default)* - see above.
+  Grid power is signed with positive import confirmed; export sign is not yet
+  observed. Battery
   power is signed and fully confirmed both ways: negative = discharging,
   positive = charging.
 - **OCEAN 2 Battery SoC** *(enabled by default)* - found 2026-07-10 in a
@@ -230,16 +250,12 @@ Four things remain open:
    serial number, but neither is confirmed yet - compare the ratio of those
    two fields against the app's SoC/capacity display at a moment where SoC
    is clearly not ~100%, to help confirm (or rule out) that reading.
-3. **Grid power, `group_87.f6`, and `group_7`.** Every capture so far has
-   read Grid as 0 W (the observed system runs with zero-feed-in/export
-   blocking, so once the battery is full, excess solar gets curtailed
-   rather than exported - Grid staying at 0 is expected, not a capture
-   gap). If your system ever imports from or exports to the grid, that's
-   the moment to capture - compare the "OCEAN 2 Raw Telemetry" sensor's
-   `raw_decoded` attribute against a dashboard screenshot taken at the same
-   moment, and open an issue/PR with what you find. Same capture would also
-   help explain `group_87.f6` (still equals `group_87.f3` in every sample
-   so far) and the sibling `group_7` block (still fully unconfirmed).
+3. **Grid export sign, `group_87.f6`, and `group_7`.** Positive Grid import
+   is confirmed, but this installation blocks feed-in, so a negative/export
+   sample is still needed to confirm that side of the sign convention. The
+   same capture may help explain `group_87.f6` (still equals
+   `group_87.f3` in every sample so far) and the sibling `group_7` block
+   (still fully unconfirmed).
 4. **Per-phase power/voltage and BMS details.** The new "Experimental Phase
    N Power/Voltage" and BMS sensors (see Sensors above) are pure hypotheses
    from value ranges alone, with no known-imbalanced-phase capture to check
